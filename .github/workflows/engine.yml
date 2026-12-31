@@ -20,6 +20,10 @@ jobs:
           distribution: temurin
       - name: Install tools
         run: pip install "onnxruntime==$ORT" onnx flatbuffers ninja
+      - name: Install NDK 28
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null || true
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
       - name: Get ONNX Runtime source
         run: git clone --depth 1 --branch "v$ORT" --recursive https://github.com/microsoft/onnxruntime.git ort
       - name: Convert the model and list what it needs
@@ -33,6 +37,7 @@ jobs:
             --optimization_style Fixed --target_platform arm --enable_type_reduction
           ls -l models
       - name: Build the small engine (slow)
+        shell: bash
         run: |
           cat > settings.json <<'JSON'
           {
@@ -41,14 +46,17 @@ jobs:
             "android_target_sdk_version": 35,
             "build_params": ["--android", "--parallel", "--cmake_generator=Ninja",
               "--build_java", "--build_shared_lib", "--minimal_build", "--disable_ml_ops",
-              "--enable_reduced_operator_type_support", "--skip_tests"]
+              "--enable_reduced_operator_type_support", "--skip_tests", "--compile_no_warning_as_error"]
           }
           JSON
           ops=$(find models -name '*.config' | head -1)
           python ort/tools/ci_build/github/android/build_aar_package.py \
             --build_dir "$PWD/build" --config MinSizeRel \
-            --android_sdk_path "$ANDROID_HOME" --android_ndk_path "$ANDROID_NDK_LATEST_HOME" \
-            --include_ops_by_config "$PWD/$ops" settings.json
+            --android_sdk_path "$ANDROID_HOME" --android_ndk_path "$ANDROID_HOME/ndk/28.2.13676358" \
+            --include_ops_by_config "$PWD/$ops" settings.json 2>&1 | tee build.log
+      - name: Show the real error
+        if: failure()
+        run: grep -n -B2 -A4 -E 'error:|FAILED:|CMake Error' build.log | head -60 || tail -60 build.log
       - name: Show size and publish
         env:
           GH_TOKEN: ${{ github.token }}
