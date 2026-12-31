@@ -1,0 +1,60 @@
+name: Build small AI engine
+on: workflow_dispatch
+permissions:
+  contents: write
+
+env:
+  ORT: "1.31.1"
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: temurin
+      - name: Install tools
+        run: pip install "onnxruntime==$ORT" onnx flatbuffers ninja
+      - name: Get ONNX Runtime source
+        run: git clone --depth 1 --branch "v$ORT" --recursive https://github.com/microsoft/onnxruntime.git ort
+      - name: Convert the model and list what it needs
+        run: |
+          mkdir models
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/grammar-v1"
+          for f in encoder_model_quantized.onnx decoder_model_quantized.onnx tokenizer.json; do
+            curl -fsSL -o "models/$f" "$base/$f"
+          done
+          python -m onnxruntime.tools.convert_onnx_models_to_ort models \
+            --optimization_style Fixed --target_platform arm --enable_type_reduction
+          ls -l models
+      - name: Build the small engine (slow)
+        run: |
+          cat > settings.json <<'JSON'
+          {
+            "build_abis": ["arm64-v8a", "armeabi-v7a"],
+            "android_min_sdk_version": 26,
+            "android_target_sdk_version": 35,
+            "build_params": ["--android", "--parallel", "--cmake_generator=Ninja",
+              "--build_java", "--build_shared_lib", "--minimal_build", "--disable_ml_ops",
+              "--enable_reduced_operator_type_support", "--skip_tests"]
+          }
+          JSON
+          ops=$(find models -name '*.config' | head -1)
+          python ort/tools/ci_build/github/android/build_aar_package.py \
+            --build_dir "$PWD/build" --config MinSizeRel \
+            --android_sdk_path "$ANDROID_HOME" --android_ndk_path "$ANDROID_NDK_LATEST_HOME" \
+            --include_ops_by_config "$PWD/$ops" settings.json
+      - name: Show size and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp "$(find build/aar_out -name '*.aar' | head -1)" onnxruntime-small.aar
+          unzip -lv onnxruntime-small.aar | grep '\.so'
+          gh release create grammar-v2 --title "Grammar model, small engine" --notes "ONNX Runtime $ORT minimal build (MIT) and ORT-format model (MIT)" || true
+          gh release upload grammar-v2 onnxruntime-small.aar models/*.ort models/tokenizer.json --clobber
